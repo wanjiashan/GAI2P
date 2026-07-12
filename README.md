@@ -19,13 +19,11 @@ pip3 install torchvision=0.18.0
 
 You could download the processed data [here](https://drive.google.com/drive/folders/1ykHg5y65Qsp0tMpiZ8lRZvydpIXrO_4D)(~102G) or process it from source. For more details, please refer to [CorrI2P](https://github.com/rsy6318/CorrI2P).
 
-**Please reserve enough space for processed Nuscenes dataset (200G+) !!!**
-
 ### Evaluation
 
-For the KITTI Odometry dataset and Nuscenes dataset, we provide pre-trained models on [OneDrive](https://1drv.ms/f/s!AhENMf-PTXKL0Bq11ewNUGBbA9m3?e=xGthS3) and [Baidu Disk](https://pan.baidu.com/s/1Vo4WiyJ6J4sKgveFXrycVQ?pwd=51p0).
-Please download the weights of CoFiI2P from webdrive and put them in a folder like ``ckpt/``.
-Example: evaluate ``CoFiI2P`` on the KITTI Odometry dataset
+For the KITTI Odometry dataset and HFUT-OP360 dataset, we provide pre-trained models on [OneDrive](https://1drv.ms/f/s!AhENMf-PTXKL0Bq11ewNUGBbA9m3?e=xGthS3) and [Baidu Disk](https://pan.baidu.com/s/1Vo4WiyJ6J4sKgveFXrycVQ?pwd=51p0).
+Please download the weights of GAI2P from webdrive and put them in a folder like ``ckpt/``.
+Example: evaluate ``GAI2P`` on the KITTI Odometry dataset
 
 ```
 python -m evaluation.eval_all ./checkpoints/i2p_kitti.t7 kitti
@@ -42,13 +40,13 @@ python -m evaluation.calc_result
 The evaluation results on the KITTI Odometry dataset should be close to:
 
 ```
-RRE = 1.25 ± 0.85, RTE = 0.28 ± 0.16
+RRE = , RTE = 
 ```
 
-The evaluation results on the Nuscenes dataset should be close to:
+The evaluation results on the HFUT-OP360 dataset should be close to:
 
 ```
-RRE = 2.61 ± 9.70, RTE = 1.24 ± 8.86
+RRE = , RTE = 
 ```
 
 ### Training
