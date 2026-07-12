@@ -1,0 +1,6 @@
+eval_results/
+checkpoint/
+logs/
+__pycache__/
+*.npy
+*.vscode
