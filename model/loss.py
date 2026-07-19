@@ -2,6 +2,75 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from einops import rearrange
+
+
+def fine_circle_loss(fine_img_feature, fine_pc_feature, relative_index, num_kpt=64):
+    m = 0.2
+    gamma = 5
+
+    fine_img_feature_flatten = rearrange(fine_img_feature, "n c h w -> n c (h w)")
+    fine_pc_feature = fine_pc_feature.unsqueeze(-1)
+    dist = torch.cosine_similarity(
+        fine_img_feature_flatten.unsqueeze(-1),
+        fine_pc_feature.unsqueeze(-2),
+    )
+
+    device = fine_img_feature.device
+    relative_index = relative_index.long().to(device)
+    label = torch.zeros(num_kpt, 16, device=device)
+    index = torch.arange(0, num_kpt, 1, device=device)
+    true_index = torch.cat((index.unsqueeze(1), relative_index.unsqueeze(1)), 1)
+    label[true_index[:, 0], true_index[:, 1]] = 1
+
+    dist = torch.squeeze(dist)
+    pos = label
+    neg = 1 - label
+    sp = dist * pos
+    sn = dist * neg
+    ap = torch.relu(-sp.detach() + pos + pos * m)
+    an = torch.relu(sn.detach() + neg * m)
+    delta_p = 1 - m
+    delta_n = m
+
+    logit_p = -ap * (sp - pos * delta_p) * gamma
+    logit_n = an * (sn - neg * delta_n) * gamma
+    loss_p = torch.sum(torch.exp(logit_p) * pos, dim=-1)
+    loss_n = torch.sum(torch.exp(logit_n) * neg, dim=-1)
+    return torch.mean(torch.log(1 + loss_n * loss_p))
+
+
+def overlap_loss(inline_pc_score, outline_pc_score):
+    bce_loss = nn.BCELoss()
+    device = inline_pc_score.device
+    pos_label = torch.ones(inline_pc_score.shape[0], device=device)
+    neg_label = torch.zeros(outline_pc_score.shape[0], device=device)
+    label = torch.cat((pos_label, neg_label), 0)
+    score = torch.cat((inline_pc_score, outline_pc_score), 0)
+    return bce_loss(score, label)
+
+
+def desc_loss(img_features, pc_features, correspondence_mask, pos_margin=0.2, neg_margin=0.8):
+    dist = 1 - torch.sum(img_features.unsqueeze(-1) * pc_features.unsqueeze(-2), dim=0)
+
+    pos_mask = correspondence_mask > 0
+    pos_dist = dist[pos_mask]
+    pos_loss = torch.mean(torch.clamp(pos_dist - pos_margin, min=0))
+
+    neg_mask = correspondence_mask == 0
+    neg_dist = dist[neg_mask]
+    neg_loss = torch.mean(torch.clamp(neg_margin - neg_dist, min=0))
+
+    loss = pos_loss + neg_loss
+    return loss, dist
+
+
+def feature_fusion_pose_loss(pose_pred, pose_gt):
+    pred_rot = F.normalize(pose_pred[:, 0:2], dim=-1)
+    gt_rot = F.normalize(pose_gt[:, 0:2], dim=-1)
+    loss_rot = (1.0 - (pred_rot * gt_rot).sum(dim=-1).clamp(-1.0, 1.0)).mean()
+    loss_trans = F.smooth_l1_loss(pose_pred[:, 2:4], pose_gt[:, 2:4])
+    return loss_rot + loss_trans, loss_rot, loss_trans
 
 
 class FusionLoss(nn.Module):

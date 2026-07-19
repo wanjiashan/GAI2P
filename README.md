@@ -46,7 +46,7 @@ RRE = , RTE =
 The evaluation results on the HFUT-OP360 dataset should be close to:
 
 ```
-RRE = , RTE = 
+RRE = , RTE =
 ```
 
 ### Training

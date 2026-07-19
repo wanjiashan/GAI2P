@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from model.network import GAI2P
+from model.fusion_model import FeatureFusion
 from data.kitti import kitti_pc_img_dataset
 from data.nuscenes import nuscenes_pc_img_dataset
 from data.options import Options_KITTI,Options_Nuscenes
@@ -23,6 +24,41 @@ def get_P_diff(P_pred_np,P_gt_np):
     R_diff=Rotation.from_matrix(r_diff)
     angles_diff=np.sum(np.abs(R_diff.as_euler('xzy',degrees=True)))
     return t_diff,angles_diff
+
+
+def build_feature_fusion_pose_target(P, opt):
+    if P.dim() == 2:
+        P = P.unsqueeze(0)
+
+    rot = P[:, 0:3, 0:3]
+    yaw = torch.atan2(rot[:, 0, 2], rot[:, 0, 0])
+    rot_target = torch.stack([torch.cos(yaw), torch.sin(yaw)], dim=1)
+
+    trans_scale = float(getattr(opt, "feature_fusion_trans_scale", 10.0))
+    trans_scale = max(trans_scale, 1e-6)
+    trans_target = P[:, [0, 2], 3] / trans_scale
+    return torch.cat([rot_target, trans_target], dim=1)
+
+
+def build_feature_fusion_inputs(
+    img_features_flatten_inline,
+    pc_features_inline,
+    img_xy_flatten_inline,
+    pc_xyz_inline,
+    coarse_img_mask,
+):
+    img_query = img_features_flatten_inline.transpose(0, 1).unsqueeze(0)
+    pcd_query = pc_features_inline.transpose(0, 1).unsqueeze(0)
+
+    img_keypoints = img_xy_flatten_inline.transpose(0, 1).float()
+    img_w = max(int(coarse_img_mask.size(-1)) - 1, 1)
+    img_h = max(int(coarse_img_mask.size(-2)) - 1, 1)
+    img_keypoints[:, 0] = img_keypoints[:, 0] / img_w
+    img_keypoints[:, 1] = img_keypoints[:, 1] / img_h
+    img_keypoints = img_keypoints.unsqueeze(0)
+
+    pcd_keypoints = pc_xyz_inline.transpose(0, 1).float().unsqueeze(0)
+    return img_query, pcd_query, img_keypoints, pcd_keypoints
 
 def test_acc(model,testdataloader,opt,topk_range = 5):
     
@@ -148,11 +184,13 @@ if __name__=='__main__':
                                            num_workers = opt.num_workers)
 
     model=GAI2P(opt).cuda()
+    feature_fusion = FeatureFusion(query_input_dim=128).cuda()
     if args.ft_from:
         model.load_state_dict(torch.load(args.ft_from),strict = True)
         
     current_lr=opt.lr
-    learnable_params=filter(lambda p:p.requires_grad,model.parameters())
+    learnable_params=list(filter(lambda p:p.requires_grad,model.parameters()))
+    learnable_params += list(filter(lambda p:p.requires_grad,feature_fusion.parameters()))
     optimizer=torch.optim.Adam(learnable_params,lr=current_lr)
 
     curr_time = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -186,6 +224,7 @@ if __name__=='__main__':
             global_step+=1
             start_time = time.time()
             model.train()
+            feature_fusion.train()
             mode = 'train'
             optimizer.zero_grad()
             img=data['img'].cuda()
@@ -279,7 +318,21 @@ if __name__=='__main__':
                 fine_recall = torch.sum(recall_num) / opt.num_kpt
                 writer.add_scalar('fine_recall', fine_recall, int(global_step / 100.0))
             loss_fine = fine_circle_loss(fine_img_feature_patch, fine_pc_inline_feature, relative_index, opt.num_kpt)
-            loss = loss_desc + loss_coarse + loss_fine
+            feature_fusion_inputs = build_feature_fusion_inputs(
+                img_features_flatten_inline=img_features_flatten_inline,
+                pc_features_inline=pc_features_inline,
+                img_xy_flatten_inline=img_xy_flatten_inline,
+                pc_xyz_inline=pc_xyz_inline,
+                coarse_img_mask=coarse_img_mask,
+            )
+            pose_pred = feature_fusion(*feature_fusion_inputs)
+            pose_gt = build_feature_fusion_pose_target(P, opt).to(pose_pred.device)
+            loss_feature_fusion, loss_feature_fusion_rot, loss_feature_fusion_trans = feature_fusion_pose_loss(
+                pose_pred,
+                pose_gt,
+            )
+            feature_fusion_weight = float(getattr(opt, "feature_fusion_loss_weight", 0.1))
+            loss = loss_desc + loss_coarse + loss_fine + feature_fusion_weight * loss_feature_fusion
             # back_start = time.time()
             loss.backward()
             # back_end = time.time()
@@ -294,14 +347,18 @@ if __name__=='__main__':
             writer.add_scalar('loss_desc:', loss_desc, global_step)
             writer.add_scalar('loss_coarse:', loss_coarse.detach().cpu().numpy(), global_step)
             writer.add_scalar('loss_fine:', loss_fine.detach().cpu().numpy(), global_step)
+            writer.add_scalar('loss_feature_fusion:', loss_feature_fusion.detach().cpu().numpy(), global_step)
+            writer.add_scalar('loss_feature_fusion_rot:', loss_feature_fusion_rot.detach().cpu().numpy(), global_step)
+            writer.add_scalar('loss_feature_fusion_trans:', loss_feature_fusion_trans.detach().cpu().numpy(), global_step)
             
             if global_step % 10 == 0:
-                logger.info('%s-%d-%d, loss: %f, loss_desc: %f, loss_coarse: %f, loss_fine: %f'
+                logger.info('%s-%d-%d, loss: %f, loss_desc: %f, loss_coarse: %f, loss_fine: %f, loss_feature_fusion: %f'
                             %('train',epoch,global_step,
                             loss.data.cpu().numpy(), 
                             loss_desc.data.cpu().numpy(), 
                             loss_coarse.data.cpu().numpy(),
-                            loss_fine.data.cpu().numpy()))
+                            loss_fine.data.cpu().numpy(),
+                            loss_feature_fusion.data.cpu().numpy()))
             
             if global_step % opt.val_freq == 0:
                 acc = test_acc(model,testloader,opt)
@@ -331,3 +388,4 @@ if __name__=='__main__':
                         %('train',epoch,global_step,current_lr))
             
         torch.save(model.state_dict(),os.path.join(save_path,'mode_epoch_%d.t7'%epoch))
+        torch.save(feature_fusion.state_dict(),os.path.join(save_path,'feature_fusion_epoch_%d.t7'%epoch))

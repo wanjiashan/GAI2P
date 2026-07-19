@@ -184,3 +184,151 @@ class VertexPred(nn.Module):
 
         vertex = torch.cat([center, dir], dim = 1)
         return vertex
+
+class FeatureFusion(nn.Module):
+    def __init__(
+        self,
+        query_input_dim: int,
+    ):
+        super().__init__()
+        self.mlp1 = nn.Sequential(
+            nn.Linear(3, 32), 
+            nn.ReLU(),
+            nn.Linear(32, 64), 
+            nn.ReLU(),
+            nn.Linear(64, 128), 
+            nn.LayerNorm(128),
+            nn.ReLU(),
+        )
+
+        self.mlp2 = nn.Sequential(
+            nn.Linear(2, 32), 
+            nn.ReLU(),
+            nn.Linear(32, 64), 
+            nn.ReLU(),
+            nn.Linear(64, 128), 
+            nn.LayerNorm(128),
+            nn.ReLU(),
+        )
+
+        self.pose_mlp1 = nn.Sequential(
+            nn.Linear(512, 256), 
+            nn.ReLU(),
+            nn.Linear(256, 256), 
+            nn.ReLU(),
+        )
+
+        self.pose_mlp2 = nn.Sequential(
+            nn.Linear(512, 512),
+            nn.ReLU(),
+            nn.Linear(512, 512),
+            nn.ReLU(),
+        )
+
+        self.rotation_estimator = nn.Sequential(
+            nn.Linear(512, 256),
+            nn.ReLU(),
+            nn.Linear(256, 128),
+            nn.ReLU(),
+            nn.Linear(128, 64),
+            nn.ReLU(),
+            nn.Linear(64, 32),
+            nn.ReLU(),
+            nn.Linear(32, 2),
+        )
+
+        self.translation_estimator = nn.Sequential(
+            nn.Linear(512, 256),
+            nn.ReLU(),
+            nn.Linear(256, 128),
+            nn.ReLU(),
+            nn.Linear(128, 64),
+            nn.ReLU(),
+            nn.Linear(64, 32),
+            nn.ReLU(),
+            nn.Linear(32, 2),
+        )
+        
+        if query_input_dim == 512:
+            self.img_query_proj = nn.Sequential(
+                nn.Linear(512, 256), 
+                nn.ReLU(),
+                nn.Linear(256, 128), 
+                nn.LayerNorm(128),
+                nn.ReLU(),
+            )
+
+            self.pcd_query_proj = nn.Sequential(
+                nn.Linear(512, 256), 
+                nn.ReLU(),
+                nn.Linear(256, 128), 
+                nn.LayerNorm(128),
+                nn.ReLU(),
+            )
+        elif query_input_dim == 256:
+            self.img_query_proj = nn.Sequential(
+                nn.Linear(256, 128), 
+                nn.ReLU(),
+                nn.Linear(128, 128), 
+                nn.LayerNorm(128),
+                nn.ReLU(),
+            )
+
+            self.pcd_query_proj = nn.Sequential(
+                nn.Linear(256, 128), 
+                nn.ReLU(),
+                nn.Linear(128, 128), 
+                nn.LayerNorm(128),
+                nn.ReLU(),
+            )
+        elif query_input_dim == 128:
+            self.img_query_proj = nn.Sequential(
+                nn.Linear(128, 128), 
+                nn.ReLU(),
+                nn.Linear(128, 128), 
+                nn.LayerNorm(128),
+                nn.ReLU(),
+            )
+
+            self.pcd_query_proj = nn.Sequential(
+                nn.Linear(128, 128), 
+                nn.ReLU(),
+                nn.Linear(128, 128), 
+                nn.LayerNorm(128),
+                nn.ReLU(),
+            )
+
+    def forward(
+        self,
+        img_query: Tensor,
+        pcd_query: Tensor,
+        img_keypoints: Tensor,
+        pcd_keypoints: Tensor,
+    ) -> Tensor:
+        '''
+        query_pcd_feats:            [1, num_queries, 128]
+        query_img_feats:            [1, num_queries, 128]
+        img_keypoints:              [1, num_queries, 2]    (normalized)
+        pcd_keypoints:              [1, num_queries, 3]
+        '''
+        pixel_embed = self.mlp2(img_keypoints)
+        points_embed = self.mlp1(pcd_keypoints)
+
+        img_query_feats = self.img_query_proj(img_query)
+        pcd_query_feats = self.pcd_query_proj(pcd_query)
+
+        pose_feats = torch.cat([pixel_embed, img_query_feats, points_embed, pcd_query_feats], dim = -1)
+
+        pose_feats = self.pose_mlp1(pose_feats)
+        pose_global = torch.mean(pose_feats, dim = 1, keepdim = True)
+
+        pose_feats = torch.cat([pose_feats, pose_global.expand_as(pose_feats)], dim = -1)
+        pose_feats = self.pose_mlp2(pose_feats).mean(dim=1)
+
+        r = F.normalize(self.rotation_estimator(pose_feats), dim = -1)
+
+        t = self.translation_estimator(pose_feats)
+
+        RT_estimate = torch.cat([r, t], dim = 1)
+
+        return RT_estimate

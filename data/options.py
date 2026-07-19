@@ -41,6 +41,8 @@ class Options_KITTI:
         self.pc_thres = 0.9
         self.pos_margin = 0.2
         self.neg_margin = 1.8
+        self.feature_fusion_loss_weight = 0.1
+        self.feature_fusion_trans_scale = 10.0
 
         self.train_batch_size = 1
         self.val_batch_size = 1
@@ -98,6 +100,8 @@ class Options_Nuscenes:
         self.pc_thres = 0.9
         self.pos_margin = 0.2
         self.neg_margin = 1.8
+        self.feature_fusion_loss_weight = 0.1
+        self.feature_fusion_trans_scale = 10.0
 
         self.train_batch_size = 1
         self.val_batch_size = 1
@@ -113,6 +117,5 @@ class Options_Nuscenes:
         self.lr_decay_step = 0.25
         self.lr_decay_scale = 0.5
         self.val_freq = 100
-
 
 
