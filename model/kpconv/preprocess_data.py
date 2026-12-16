@@ -1,12 +1,20 @@
 
 # from functools import partial
 import open3d as o3d
-from open3d.ml.torch.layers import FixedRadiusSearch, KNNSearch
+from scipy.spatial import cKDTree
 import numpy as np
 import torch
 # from kpconv.preprocess_data_kpconv import*
 import time
 # Stack mode utilities
+
+
+def unbatch_pyramid(batch, device):
+    """Remove only the DataLoader batch axis, keeping single-neighbor tables 2D."""
+    return {
+        key: value[0].to(device) if torch.is_tensor(value) else [v[0].to(device) for v in value]
+        for key, value in batch.items()
+    }
 
 
 def radius_search(pcd_tree, lengths, query_pcd, radius, neighbor_limits, mode=None):
@@ -33,75 +41,29 @@ def radius_search(pcd_tree, lengths, query_pcd, radius, neighbor_limits, mode=No
     return neighbor
 
 
-def precompute_point_cloud_stack_mode(points, intensity, normals, lengths, num_stages):
-    # assert num_stages == len(neighbor_limits)
-    radius_num = 128
-    points_list = []
-    lengths_list = []
-    neighbors_list = []
-    subsampling_list = []
-    upsampling_list = []
+def precompute_point_cloud_stack_mode(points, intensity, normals, lengths, num_stages, rng=None):
+    """Build nested KPConv levels without requiring Open3D's PyTorch extension."""
+    rng = np.random if rng is None else rng
+    levels = [np.ascontiguousarray(points.T, dtype=np.float32)]
+    for _ in range(1, num_stages):
+        prev = levels[-1]
+        levels.append(prev[rng.choice(len(prev), len(prev) // 2, replace=False)])
 
-    pcd = o3d.geometry.PointCloud()
-    pcd.points=o3d.utility.Vector3dVector(np.transpose(points))
-    # intensity_max=np.max(intensity)
+    trees = [cKDTree(level) for level in levels]
 
-    # fake_colors=np.zeros((points.shape[1],3))
-    # fake_colors[:,0:1]=np.transpose(intensity)/intensity_max
-
-    # pcd.colors=o3d.utility.Vector3dVector(fake_colors)
-    # pcd.normals=o3d.utility.Vector3dVector(np.transpose(normals))
-    # grid subsampling
-    for i in range(num_stages):
-        if i > 0:
-            # random sample half points of last stage(except stage1)
-            pcd = pcd.random_down_sample(0.5)
-            # print(pcd.shape)
-
-        # down_pcd_points=np.transpose(np.asarray(points.points))
-        # intensity=np.transpose(np.asarray(points.colors)[:,0:1])*intensity_max
-        # sn=np.transpose(np.asarray(points.normals))
-        points_list.append(torch.Tensor(np.asarray(pcd.points)))
-        lengths_list.append(int(lengths))
-        lengths = lengths // 2
-        # intensity_list.append(intensity)
-        # normals_list.append(sn)
-
-    # radius search
-    for i in range(num_stages):
-        nsearch = KNNSearch(return_distances=True)
-        # fixed_radius_search = FixedRadiusSearch(return_distances=True)
-
-        cur_points = points_list[i]
-        # start = time.time()
-        # pcd_tree = o3d.geometry.KDTreeFlann(cur_points)
-        # neighbors = radius_search(pcd_tree, lengths_list[i], cur_points, radius=radius, neighbor_limits=100)
-        ml_neighbors = nsearch(cur_points, cur_points,radius_num)
-        # fixed_neighbors = fixed_radius_search(cur_points, cur_points, radius=0.5)
-        # end = time.time()
-        # print(end-start)
-
-        neighbors = ml_neighbors.neighbors_index.reshape(lengths_list[i], radius_num)
-        neighbors_list.append(neighbors)
-
-        if i < num_stages - 1:
-            sub_points = points_list[i + 1]
-            # sub_lengths = lengths_list[i + 1]
-
-            subsampling = nsearch(cur_points, sub_points, radius_num).neighbors_index.reshape(lengths_list[i+1], radius_num)
-            subsampling_list.append(subsampling)
-
-            upsampling = nsearch(sub_points, cur_points, radius_num).neighbors_index.reshape(lengths_list[i], radius_num)
-            # upsampling = radius_search(sub_pcdtree, lengths_list[i], cur_points, radius=radius * 2, neighbor_limits=100, mode='upsample')
-            upsampling_list.append(upsampling)
+    def indices(source, query, k=128):
+        _, idx = trees[source].query(levels[query], k=min(k, len(levels[source])))
+        return torch.as_tensor(idx.reshape(len(levels[query]), -1), dtype=torch.long)
 
     return {
-        'points': points_list,
-        'lengths': lengths_list,
-        'neighbors': neighbors_list,
-        'subsampling': subsampling_list,
-        'upsampling': upsampling_list,
-            }
+        "points": [torch.from_numpy(p) for p in levels],
+        "lengths": [len(p) for p in levels],
+        "neighbors": [indices(i, i) for i in range(num_stages)],
+        "subsampling": [indices(i, i + 1) for i in range(num_stages - 1)],
+        # The decoder only uses the first neighbor for nearest upsampling.
+        "upsampling": [indices(i + 1, i, k=1) for i in range(num_stages - 1)],
+    }
+
 
 def square_distance(src, tgt, normalize=False):
     '''

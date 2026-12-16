@@ -1,164 +1,102 @@
-import os
-os.environ["CUDA_VISIBLE_DEVICES"]="0"
-import torch
+"""Predict cloud-to-camera poses and optionally score labeled frames."""
 import argparse
-import numpy as np
-from scipy.spatial.transform import Rotation
 from pathlib import Path
+
 import cv2
+import numpy as np
+import torch
+from scipy.spatial.transform import Rotation
 
+from data.options import add_dataset_args, make_dataset, make_options
+from model.kpconv.preprocess_data import unbatch_pyramid
 from model.network import GAI2P
-from data.kitti import kitti_pc_img_dataset
-from data.nuscenes import nuscenes_pc_img_dataset
-from data.options import * 
 
-def get_P_diff(P_pred_np,P_gt_np):
-    P_diff=np.dot(np.linalg.inv(P_pred_np),P_gt_np)
-    t_diff=np.linalg.norm(P_diff[0:3,3])
-    r_diff=P_diff[0:3,0:3]
-    R_diff=Rotation.from_matrix(r_diff)
-    angles_diff=np.sum(np.abs(R_diff.as_euler('xzy',degrees=True)))
-    return t_diff,angles_diff
 
-if __name__=='__main__':
-    
-    parser = argparse.ArgumentParser(description='Image-to-Point Cloud Registration (GAI2P)')
-    parser.add_argument("ckpt",type = str, help = "checkpoint path")
-    parser.add_argument("dataset",type = str,help = "eval dataset")
-    parser.add_argument("--eval_path", type=str, default = "eval_results", help = "path for evaluation files")
+def get_P_diff(P_pred_np, P_gt_np):
+    delta = np.linalg.inv(P_pred_np) @ P_gt_np
+    translation = np.linalg.norm(delta[:3, 3])
+    # Preserve the repository's Euler-angle metric for comparison.
+    angles = Rotation.from_matrix(delta[:3, :3]).as_euler("xzy", degrees=True)
+    return translation, np.abs(angles).sum()
+
+
+def estimate_pose(points, pixels, K):
+    if len(points) < 4:
+        return None
+    try:
+        ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+            np.ascontiguousarray(points, dtype=np.float32),
+            np.ascontiguousarray(pixels, dtype=np.float32),
+            K, None, iterationsCount=10000,
+        )
+    except cv2.error:
+        return None
+    if not ok or inliers is None or len(inliers) < 4:
+        return None
+    pose = np.eye(4)
+    pose[:3, :3] = cv2.Rodrigues(rvec)[0]
+    pose[:3, 3] = tvec.ravel()
+    return pose if np.isfinite(pose).all() else None
+
+
+@torch.no_grad()
+def predict(model, data):
+    pyramid = unbatch_pyramid(data["pc_data_dict"], "cuda")
+    # Test-time matches are computed without ground-truth keypoints or poses.
+    outputs = model(pyramid, data["img"].cuda(), None, None, None, "test")
+    _, _, _, scores, patches, descriptors, centers, points = outputs
+    best = torch.cosine_similarity(patches, descriptors.unsqueeze(-1), dim=1).argmax(dim=1)
+    pixels = (centers - 2 + torch.stack((best % 4, best // 4))).T.float().cpu().numpy()
+    points = points.cpu().numpy()
+    K = data["K"][0].numpy()
+    pose = estimate_pose(points, pixels, K)
+    return {
+        "image": data.get("image_path", [None])[0],
+        "cloud": data.get("cloud_path", [None])[0],
+        "success": pose is not None,
+        "pred_P": pose,
+        "K": K,
+        "points": pyramid["points"][1].cpu().numpy(),
+        "superpoints": pyramid["points"][-1].cpu().numpy(),
+        "superpoints_score": scores.cpu().numpy(),
+        "fine_xy": pixels,
+        "object_points": points,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("ckpt", help="GAI2P checkpoint")
+    add_dataset_args(parser)
+    parser.add_argument("--split", choices=["val", "test"], default="val")
+    parser.add_argument("--eval_path", "--eval-path", default="eval_results")
     args = parser.parse_args()
+    opt = make_options(args)
+    dataset = make_dataset(opt, args.split, inference=True)
+    loader = torch.utils.data.DataLoader(dataset, batch_size=1, shuffle=False,
+                                        num_workers=opt.num_workers)
+    model = GAI2P(opt)
+    model.load_state_dict(torch.load(args.ckpt, map_location="cpu", weights_only=True))
+    model.cuda().eval()
 
-    if args.dataset == "kitti":
-        opt = Options_KITTI()
-        dataset = kitti_pc_img_dataset(opt,"val",is_front=False)
-    elif args.dataset == "nuscenes":
-        opt = Options_Nuscenes()
-        dataset = nuscenes_pc_img_dataset(opt,"val",is_front=False)
-    else:
-        raise ValueError("only support KITTI and Nuscenes now!")
+    output = Path(args.eval_path) / args.dataset / args.split
+    output.mkdir(parents=True, exist_ok=True)
+    errors = []
+    success = 0
+    for step, data in enumerate(loader):
+        result = predict(model, data)
+        success += int(result["success"])
+        if "P" in data:
+            result["GT_P"] = result["P"] = data["P"][0].numpy()
+            # Failed registrations remain in the recall denominator.
+            errors.append(get_P_diff(result["pred_P"], result["GT_P"])
+                          if result["success"] else (np.inf, np.inf))
+        np.save(output / f"{step:06d}.npy", result)
+        print(step, "OK" if result["success"] else "PnP failed", result["image"])
+    print(f"Estimated poses: {success}/{len(dataset)}. Results in {output}")
+    t_error, r_error = np.asarray(errors, dtype=float).reshape(-1, 2).T
+    np.savez(output / "metrics.npz", t_error=t_error, r_error=r_error, frames=len(dataset))
 
-    assert len(dataset) > 10
-    
-    testloader=torch.utils.data.DataLoader(dataset,
-                                           batch_size=opt.val_batch_size,
-                                           shuffle=False,
-                                           drop_last=False,
-                                           num_workers=opt.num_workers)
-    model=GAI2P(opt)
-    model.load_state_dict(torch.load(args.ckpt))
-    model=model.cuda()
 
-    eval_path = Path(args.eval_path) / args.dataset    
-    if os.path.exists(eval_path) == False:
-        os.makedirs(eval_path)
-
-    t_diff_set=[]
-    angles_diff_set=[]
-    success_num = 0
-    total_time = []
-    # infer_time = []
-    with torch.no_grad():
-        for step,data in enumerate(testloader):
-            save_dict = {}
-            # total_start = time.time()
-            model.eval()
-            mode = 'test'
-            # optimizer.zero_grad()
-            img=data['img'].cuda()
-            pc_data_dict=data['pc_data_dict']
-            for key in pc_data_dict:
-                for j in range(len(pc_data_dict[key])):
-                    pc_data_dict[key][j] = torch.squeeze(pc_data_dict[key][j]).cuda()
-            pc_data_dict['feats'] = torch.squeeze(pc_data_dict['feats']).cuda()
-            K_4=torch.squeeze(data['K_4'].cuda())
-            K=torch.squeeze(data['K'].cuda())
-            P=torch.squeeze(data['P']).cpu().numpy()
-            coarse_img_mask=torch.squeeze(data['coarse_img_mask']).cuda()  # [20, 64]
-            pc_kpt_idx=torch.squeeze(data['pc_kpt_idx']).cuda()  #(128)
-            pc_outline_idx=torch.squeeze(data['pc_outline_idx']).cuda()  #(128)
-            fine_img_kpt_index = torch.squeeze(data['fine_img_kpt_index']).cuda()  # [128]
-            
-            coarse_img_kpt_idx=torch.squeeze(data['coarse_img_kpt_idx']).cuda()  # [128]
-            fine_center_kpt_coors = torch.squeeze(data['fine_center_kpt_coors']).cuda()  #[3, 128]
-            fine_xy = torch.squeeze(data['fine_xy_coors']).cuda()
-            fine_pc_inline_index = torch.squeeze(data['fine_pc_inline_index']).cuda()
-
-            img_x=torch.linspace(0,coarse_img_mask.size(-1)-1,coarse_img_mask.size(-1)).view(1,-1).expand(coarse_img_mask.size(-2),coarse_img_mask.size(-1)).unsqueeze(0).cuda()
-            img_y=torch.linspace(0,coarse_img_mask.size(-2)-1,coarse_img_mask.size(-2)).view(-1,1).expand(coarse_img_mask.size(-2),coarse_img_mask.size(-1)).unsqueeze(0).cuda()
-            # [2, 20, 64] coarse level
-            img_xy=torch.cat((img_x,img_y),dim=0)
-            
-            img_features,pc_features, coarse_img_score, coarse_pc_score\
-                , fine_img_feature_patch, fine_pc_inline_feature, fine_center_xy\
-                ,coarse_pc_points=model(pc_data_dict,img, fine_center_kpt_coors,fine_xy, fine_pc_inline_index, mode)    # [1, 128, 20, 64] ,[128, 2560]
-
-            # fine_img_feature_flatten = rearrange(fine_img_feature_patch, 'n c h w -> n c (h w)')
-            fine_pc_inline_feature = fine_pc_inline_feature.unsqueeze(-1)
-            dist = torch.cosine_similarity(fine_img_feature_patch.unsqueeze(-1), fine_pc_inline_feature.unsqueeze(-2))
-            dist = torch.squeeze(dist)
-            predict_index = torch.argmax(dist, dim=1)
-            fine_xy = fine_center_xy - 2
-            fine_xy[0] = fine_xy[0] + predict_index // 4
-            fine_xy[1] = fine_xy[1] + predict_index % 4
-
-            # 确保数据维度正确
-            fine_xy = fine_xy.T  # [N, 2]
-            coarse_pc_points = coarse_pc_points.reshape(-1, 3)  # [N, 3]
-            
-            # 检查点对数量
-            if fine_xy.shape[0] < 4 or coarse_pc_points.shape[0] < 4:
-                print(f"Warning: Not enough points for PnP. Image points: {fine_xy.shape[0]}, Object points: {coarse_pc_points.shape[0]}")
-                continue
-                
-            # 确保点对数量相同
-            min_points = min(fine_xy.shape[0], coarse_pc_points.shape[0])
-            fine_xy = fine_xy[:min_points]
-            coarse_pc_points = coarse_pc_points[:min_points]
-            
-            # 转换为numpy数组并确保类型正确
-            fine_xy_np = fine_xy.cpu().numpy().astype(np.float32)
-            coarse_pc_points_np = coarse_pc_points.cpu().numpy().astype(np.float32)
-            K_np = K.cpu().numpy().astype(np.float32)
-            
-            is_success, R, t, inliers = cv2.solvePnPRansac(
-                cameraMatrix=K_np,
-                imagePoints=fine_xy_np,
-                objectPoints=coarse_pc_points_np,
-                iterationsCount=10000,
-                distCoeffs=None
-            )
-            if is_success is True:
-                success_num += 1    
-                R,_=cv2.Rodrigues(R)
-                T_pred=np.eye(4)
-                T_pred[0:3,0:3]=R
-                T_pred[0:3,3:]=t
-                t_diff,angles_diff=get_P_diff(T_pred,P)
-                print(step, angles_diff, t_diff)
-                t_diff_set.append(t_diff)
-                angles_diff_set.append(angles_diff)
-            # totol_end = time.time()
-            # total_time.append(totol_end-total_start)
-
-            save_dict['GT_P'] = P # [4, 4]
-            save_dict['pred_P'] = T_pred # [4, 4]
-            save_dict['K'] = K # [3, 3]
-            save_dict['points'] = pc_data_dict['points'][1] # [10240, 3]
-            save_dict['P'] = P # [1, 3, 160, 512]
-            save_dict['superpoints'] = pc_data_dict['points'][-1] # [1280, 3]
-            save_dict['superpoints_score'] = coarse_pc_score # [1, 1, 1280]
-            save_dict['fine_xy'] = fine_xy
-            save_dict['object_points'] = coarse_pc_points
-            print(eval_path / str('%06d.npy'%(step)))
-            np.save(eval_path / str('%06d.npy'%(step)), save_dict)
-        # total_time = np.array(total_time)
-        t_diff_set = np.array(t_diff_set)
-        angles_diff_set = np.array(angles_diff_set)
-        print(f'success num / total num: {success_num}/{len(testloader.dataset)}')
-        print(np.mean(angles_diff_set), np.mean(t_diff_set))
-        # print('per frame time:', np.mean(total_time))
-        np.save('%s_t_error.npy'%args.dataset, t_diff_set)
-        np.save('%s_r_error.npy'%args.dataset, angles_diff_set)
-            
-            
-            
+if __name__ == "__main__":
+    main()

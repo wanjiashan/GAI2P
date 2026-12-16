@@ -124,7 +124,7 @@ GAI2P
 
 ### Evaluation
 
-Pre-trained models for the KITTI Odometry and HFUT-OP360 datasets are available on
+Pre-trained models for the KITTI Odometry 、HFUT-OP360 datasets and UAVScences are available on
 [Baidu Disk](https://pan.baidu.com/s/1xAx6SS7VBlORSP_ZPANmQQ?pwd=q8rr).
 Download the GAI2P weights and put them in a folder named `checkpoints/`.
 
@@ -133,7 +133,7 @@ Example: evaluate GAI2P on the KITTI Odometry dataset (the last argument is the 
 **Step 1.** Compute the per-frame registration error and save the intermediate results:
 
 ```bash
-python -m evaluation.eval_all ./checkpoints/i2p_kitti.t7 kitti
+python -m evaluation.eval_all ./checkpoints/i2p_hfut_op360.t7 HFUT-OP360
 ```
 
 **Step 2.** Aggregate the results:
@@ -142,21 +142,14 @@ python -m evaluation.eval_all ./checkpoints/i2p_kitti.t7 kitti
 python -m evaluation.calc_result
 ```
 
-The results should be close to the following:
-
-| Dataset        |   RTE (m)   |   RRE (°)   | RR (%) |
-| :------------- | :----------: | :----------: | :----: |
-| KITTI Odometry | 0.49 ± 1.07 | 1.45 ± 2.55 | 98.80 |
-| HFUT-OP360     | 2.07 ± 1.55 | 2.06 ± 1.46 | 95.05 |
-
 <!-- TODO: add the evaluation command for HFUT-OP360 (and UAVScenes, if weights are released) -->
 
 ### Training
 
-Example: train GAI2P on the KITTI Odometry dataset.
+Example: train GAI2P on the HFUT-OP360 dataset.
 
 ```bash
-python -m train kitti
+python -m train HFUT-OP360
 ```
 
 <!-- TODO: mention GPU requirements (e.g. number / memory of GPUs used), training time, and where checkpoints and logs are saved -->

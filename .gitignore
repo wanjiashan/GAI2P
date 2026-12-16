@@ -1,4 +1,7 @@
 eval_results/
+checkpoints/
+data_set/
+model/kpconv/dispositions/
 checkpoint/
 logs/
 __pycache__/

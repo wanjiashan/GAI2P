@@ -1,73 +1,38 @@
+"""Compute reprojection errors at the fine matching resolution."""
 import numpy as np
-import os 
-import open3d as o3d
-import argparse
-from data.options import *
-from pathlib import Path
 
-def camera_matrix_scaling(K: np.ndarray, s: float):
-    K_scale = s * K
-    K_scale[2, 2] = 1
-    return K_scale
+from .calc_result import result_path
 
-if __name__=='__main__':
 
-    parser = argparse.ArgumentParser(description = "Evaluation of GAI2P")
-    parser.add_argument("dataset", type=str, help = "dataset name")
-    parser.add_argument("--eval_results_path",type=str,default = "eval_results", help = "evalution folder")
-    args = parser.parse_args()
+def main():
+    root = result_path()
+    thresholds = np.arange(51) * 0.2
+    ratios, rmse = [], []
+    with np.load(root / "metrics.npz") as metrics:
+        frames = int(metrics["frames"])
+    for index in range(frames):
+        result = np.load(root / f"{index:06d}.npy", allow_pickle=True).item()
+        if "GT_P" not in result or not len(result["object_points"]):
+            continue
+        pose = result["GT_P"]
+        camera = result["object_points"] @ pose[:3, :3].T + pose[:3, 3]
+        projected = camera @ result["K"].T
+        valid = projected[:, 2] > 1e-6
+        residual = np.full(len(camera), np.inf)
+        xy = projected[valid, :2] / projected[valid, 2:]
+        residual[valid] = np.linalg.norm(result["fine_xy"][valid] - xy, axis=1)
+        ratios.append((residual[:, None] <= thresholds).mean(axis=0))
+        if valid.any():
+            rmse.append(np.sqrt(np.mean(residual[valid] ** 2)))
+    if not ratios:
+        raise SystemExit("No labeled matches in this split.")
+    ir = np.mean(ratios, axis=0)
+    np.savez(root / "reprojection.npz", thresholds=thresholds, ir=ir, rmse=rmse)
+    if rmse:
+        print(f"Mean frame RMSE (positive depth): {np.mean(rmse):.4f} px")
+    for threshold, ratio in zip(thresholds, ir):
+        print(f"{threshold:.1f} px: {ratio:.2%}")
 
-    if args.dataset == "kitti":
-        opt = Options_KITTI()
-    elif args.dataset == "nuscenes":
-        opt = Options_Nuscenes()
-    else:
-        raise ValueError("only support kitti and nuscenes dataset now !")
 
-    results_path = Path(args.eval_results_path) / args.dataset
-
-    result_list = os.listdir(results_path)
-    
-    threshold = np.arange(0, 10.2, 0.2)
-    ir_thre_list=[]
-    rmse_thre_list=[]
-    for thre in threshold:
-        ir_list = []
-        rmse_list = []
-        for filename in result_list:
-            data_dict = np.load(results_path /  filename, allow_pickle=True).item()
-            gt_P = data_dict['GT_P']
-            pred_P = data_dict['pred_P']
-            K = data_dict['K'].cpu().numpy()
-            K_4 = camera_matrix_scaling(K, 0.25)
-            points = data_dict['points'].cpu().numpy()
-            super_points = data_dict['superpoints'].cpu().numpy()
-            superpoints_score = data_dict['superpoints_score'].cpu().numpy()
-            # P=data_dict['P']
-            fine_xy = data_dict['fine_xy'].cpu().numpy() # [2, n]
-            object_points = data_dict['object_points'].cpu().numpy() # [n, 3]
-
-            # project object points with GT pose
-            P = np.linalg.inv(gt_P)
-            proj_coarse_points = np.dot(K, np.dot(np.linalg.inv(P[0:3, 0:3]), object_points.T)-np.dot(np.linalg.inv(P[0:3, 0:3]), P[0:3, 3:]))
-            gt_pixel = proj_coarse_points[0:2] / proj_coarse_points[2] # [2, n]
-
-            residual = np.sum(np.square(fine_xy - gt_pixel),axis=0) **0.5
-
-            pixel_threshold = thre
-            rmse = np.mean(residual)
-            ir = np.sum(residual <= pixel_threshold) / residual.shape[0]
-            ir_list.append(ir)
-            rmse_list.append(rmse)
-            # if i % 100 == 0:
-                # print(i, '/', len(result_list))
-        ir_list = np.array(ir_list)
-        rmse_list = np.array(rmse_list)
-        print(f'{thre} avg ir:', np.mean(ir_list))
-        print(f'{thre} avg rmse:', np.mean(rmse_list))
-        ir_thre_list.append(np.mean(ir_list))
-        rmse_thre_list.append(rmse_list)
-    ir_thre_list = np.array(ir_thre_list)
-    rmse_thre_list = np.array(rmse_thre_list)
-    np.save('gai2p_%s_ir_%d.npy'%(args.dataset,opt.num_pc), ir_thre_list)
-    np.save('gai2p_%s_rmse_%d.npy'%(args.dataset,opt.num_pc), rmse_thre_list)
+if __name__ == "__main__":
+    main()

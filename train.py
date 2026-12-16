@@ -11,11 +11,10 @@ import time
 from pathlib import Path
 
 from model.network import GAI2P
+from model.kpconv.preprocess_data import unbatch_pyramid
 from model.fusion_model import FeatureFusion
-from data.kitti import kitti_pc_img_dataset
-from data.nuscenes import nuscenes_pc_img_dataset
-from data.options import Options_KITTI,Options_Nuscenes
-from model.loss import*
+from data.options import add_dataset_args, make_dataset, make_options
+from model.loss import desc_loss, overlap_loss, fine_circle_loss, feature_fusion_pose_loss
 
 def get_P_diff(P_pred_np,P_gt_np):
     P_diff=np.dot(np.linalg.inv(P_pred_np),P_gt_np)
@@ -60,11 +59,10 @@ def build_feature_fusion_inputs(
     pcd_keypoints = pc_xyz_inline.transpose(0, 1).float().unsqueeze(0)
     return img_query, pcd_query, img_keypoints, pcd_keypoints
 
+@torch.no_grad()
 def test_acc(model,testdataloader,opt,topk_range = 5):
     
-    t_diff_set=[]
-    angles_diff_set=[]
-    topk_list = torch.zeros(6, topk_range)
+    topk_list = []
     count = 0
     mode = 'val'
     for step,data in enumerate(testdataloader):
@@ -72,14 +70,7 @@ def test_acc(model,testdataloader,opt,topk_range = 5):
             break
         model.eval()
         img=data['img'].cuda()
-        # pc = data['pc'].cuda()  #full size
-        # intensity = data['intensity'].cuda()
-        # sn = data['sn'].cuda()
-        pc_data_dict=data['pc_data_dict']
-        for key in pc_data_dict:
-            for j in range(len(pc_data_dict[key])):
-                pc_data_dict[key][j] = torch.squeeze(pc_data_dict[key][j]).cuda()  
-        pc_data_dict['feats'] = torch.squeeze(pc_data_dict['feats']).cuda() 
+        pc_data_dict = unbatch_pyramid(data['pc_data_dict'], img.device)
         K=torch.squeeze(data['K'].cuda())
         K_4=torch.squeeze(data['K_4'].cuda())
         P=torch.squeeze(data['P'].cuda())  
@@ -122,55 +113,17 @@ def test_acc(model,testdataloader,opt,topk_range = 5):
         dist_corr = 1 - torch.sum(img_features_flatten_inline.unsqueeze(-1)*pc_features_inline.unsqueeze(-2), dim=0)
         # correspondence_mask = torch.squeeze(correspondence_mask)
         # dist_corr = torch.squeeze(dist_corr)
-        dist_mask = correspondence_mask * dist_corr  # only match got non-zero value
-        true_index_list = torch.nonzero(dist_mask, as_tuple=False)
-        true_value_list = dist_mask[true_index_list[:, 0], true_index_list[:, 1]].tolist()
-        sorted_dist, indices = torch.sort(dist_corr, dim=-1, descending=False)
-        topk = range(1,topk_range + 1)
- 
-        for k in topk:
-            candidate_values = sorted_dist[:, 0:k]
-            for i in range(pc_kpt_idx.shape[0]):  # 128
-                candidates = candidate_values[i, :].tolist()
-                for candidate in candidates:
-                    if candidate in true_value_list:
-                        topk_list[count, k - 1] += 1
+        indices = dist_corr.topk(topk_range, largest=False).indices
+        hits = correspondence_mask.gather(1, indices)
+        topk_list.append(hits.cummax(dim=1).values.mean(dim=0))
         count += 1
-    acc = torch.mean(topk_list / len(true_value_list), dim=0)
-    # print(acc)
-    # return np.mean(np.array(t_diff_set)),np.mean(np.array(angles_diff_set))
-    return acc
-
-if __name__=='__main__':
-
-    parser = argparse.ArgumentParser(description='Image-to-Point Cloud Registration (GAI2P)')
-    parser.add_argument("dataset",type = str,help = "training dataset")
-    parser.add_argument("--ft_from",type = str,required=False,help = "fine-tume from exist checkpoint")
+    return torch.stack(topk_list).mean(dim=0)
 
 
-    args = parser.parse_args()
-
-    if args.dataset == "kitti":
-        options = Options_KITTI
-        dataset = kitti_pc_img_dataset
-    elif args.dataset == "nuscenes":
-        options = Options_Nuscenes
-        dataset = nuscenes_pc_img_dataset
-    else:
-        raise ValueError("dataset name invalid, only support KITTI Odometry and Nuscenes now!")
-
-    opt = options()
-    train_dataset = dataset(opt, 
-                            'train', 
-                            is_front=False)
-    
-    test_dataset = dataset(opt,
-                            'val', 
-                            is_front=False)
-
-    assert len(train_dataset) > 10
-    assert len(test_dataset) > 10
-
+def main(args):
+    opt = make_options(args)
+    train_dataset = make_dataset(opt, "train")
+    test_dataset = make_dataset(opt, "val")
     trainloader=torch.utils.data.DataLoader(train_dataset,
                                             batch_size = opt.train_batch_size,
                                             shuffle = True,
@@ -186,7 +139,7 @@ if __name__=='__main__':
     model=GAI2P(opt).cuda()
     feature_fusion = FeatureFusion(query_input_dim=128).cuda()
     if args.ft_from:
-        model.load_state_dict(torch.load(args.ft_from),strict = True)
+        model.load_state_dict(torch.load(args.ft_from, map_location="cpu", weights_only=True),strict = True)
         
     current_lr=opt.lr
     learnable_params=list(filter(lambda p:p.requires_grad,model.parameters()))
@@ -228,14 +181,7 @@ if __name__=='__main__':
             mode = 'train'
             optimizer.zero_grad()
             img=data['img'].cuda()
-            # pc = data['pc'].cuda()  #full size
-            # intensity = data['intensity'].cuda()
-            # sn = data['sn'].cuda()
-            pc_data_dict=data['pc_data_dict']
-            for key in pc_data_dict:
-                for j in range(len(pc_data_dict[key])):
-                    pc_data_dict[key][j] = torch.squeeze(pc_data_dict[key][j]).cuda()
-            pc_data_dict['feats'] = torch.squeeze(pc_data_dict['feats']).cuda()
+            pc_data_dict = unbatch_pyramid(data['pc_data_dict'], img.device)
             K_4=torch.squeeze(data['K_4'].cuda())
             K=torch.squeeze(data['K'].cuda())
             P=torch.squeeze(data['P'].cuda())
@@ -269,8 +215,6 @@ if __name__=='__main__':
             '''
             # [128, 128]
             pc_features_inline=torch.gather(pc_features,index=pc_kpt_idx.expand(pc_features.size(0),opt.num_kpt),dim=-1)
-            # [128, 128]
-            pc_features_outline=torch.gather(pc_features,index=pc_outline_idx.expand(pc_features.size(0),opt.num_kpt),dim=-1)
             # [3, 128]
             pc_xyz_inline=torch.gather(pc_data_dict['points'][-1].T,index=pc_kpt_idx.unsqueeze(0).expand(3,opt.num_kpt),dim=-1)
             # [128, 1280]
@@ -291,10 +235,14 @@ if __name__=='__main__':
             # loss_desc = coarse_circle_loss(img_features_flatten_inline,pc_features_inline,correspondence_mask)
             loss_desc,dists=desc_loss(img_features_flatten_inline,pc_features_inline,correspondence_mask,pos_margin = opt.pos_margin,neg_margin = opt.neg_margin)
             
-            coarse_pc_inline_score = torch.squeeze(coarse_pc_score[:, :, pc_kpt_idx])
-            coarse_pc_outline_score = torch.squeeze(coarse_pc_score[:, :, pc_outline_idx])
-            writer.add_scalars('pc_score', {'inline_max': coarse_pc_inline_score.max(), 'inline_min': coarse_pc_inline_score.min(), 'inline_avg': torch.mean(coarse_pc_inline_score),
-                                            'outline_max': coarse_pc_outline_score.max(), 'outline_min': coarse_pc_outline_score.min(), 'outline_avg': torch.mean(coarse_pc_outline_score)}, global_step)
+            coarse_pc_inline_score = coarse_pc_score[0, 0, pc_kpt_idx]
+            coarse_pc_outline_score = coarse_pc_score[0, 0, pc_outline_idx]
+            score_stats = {}
+            for name, scores in (("inline", coarse_pc_inline_score), ("outline", coarse_pc_outline_score)):
+                if scores.numel():
+                    score_stats.update({name + "_max": scores.max(), name + "_min": scores.min(),
+                                        name + "_avg": scores.mean()})
+            writer.add_scalars('pc_score', score_stats, global_step)
             loss_coarse = overlap_loss(coarse_pc_inline_score, coarse_pc_outline_score)
             '''
             fine match
@@ -307,7 +255,7 @@ if __name__=='__main__':
             relative_index = relative_coors[1, :] * 4 + relative_coors[0,:]
 
             if global_step % opt.val_freq==0:
-                recall_num = torch.zeros(opt.num_kpt)
+                recall_num = torch.zeros(opt.num_kpt, device=relative_index.device)
                 fine_pc_inline = fine_pc_inline_feature.unsqueeze(-1)
                 fine_img_feature_flatten = torch.squeeze(rearrange(fine_img_feature_patch, 'b c h w -> b c (h w)'))
                 fine_dist = torch.cosine_similarity(fine_img_feature_flatten.unsqueeze(-1), fine_pc_inline.unsqueeze(-2))
@@ -389,3 +337,11 @@ if __name__=='__main__':
             
         torch.save(model.state_dict(),os.path.join(save_path,'mode_epoch_%d.t7'%epoch))
         torch.save(feature_fusion.state_dict(),os.path.join(save_path,'feature_fusion_epoch_%d.t7'%epoch))
+    writer.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Train GAI2P")
+    add_dataset_args(parser)
+    parser.add_argument("--ft_from", help="Fine-tune from a GAI2P checkpoint")
+    main(parser.parse_args())

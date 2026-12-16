@@ -1,0 +1,10 @@
+# Install the CUDA builds of torch and torchvision first (see README.md).
+numpy<2
+opencv-python<4.12
+open3d==0.17.0
+scipy
+einops
+tensorboard
+matplotlib
+Pillow
+fvcore

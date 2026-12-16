@@ -11,9 +11,7 @@ import time
 from pathlib import Path
 
 from model.gai2p_net import GAI2PNet
-from data.kitti import kitti_pc_img_dataset
-from data.nuscenes import nuscenes_pc_img_dataset
-from data.options import Options_KITTI, Options_Nuscenes
+from data.options import add_dataset_args, make_dataset, make_options
 from model.loss import *
 
 def get_P_diff(P_pred_np, P_gt_np):
@@ -108,27 +106,20 @@ def test_acc(model, testdataloader, opt, topk_range=5):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Image-to-Point Cloud Registration (GAI2P)')
-    parser.add_argument("dataset", type=str, help="training dataset")
+    add_dataset_args(parser)
     parser.add_argument("--ft_from", type=str, required=False, help="fine-tune from exist checkpoint")
     
     args = parser.parse_args()
     
-    if args.dataset == "kitti":
-        options = Options_KITTI
-        dataset = kitti_pc_img_dataset
-    elif args.dataset == "nuscenes":
-        options = Options_Nuscenes
-        dataset = nuscenes_pc_img_dataset
-    else:
-        raise ValueError("dataset name invalid, only support KITTI Odometry and Nuscenes now!")
-    
-    opt = options()
-    train_dataset = dataset(opt, 'train', is_front=False)
-    test_dataset = dataset(opt, 'val', is_front=False)
-    
-    assert len(train_dataset) > 10
-    assert len(test_dataset) > 10
-    
+    if args.dataset != "kitti":
+        # New datasets use the same KPConv backbone and checkpoint format as eval_all.
+        from train import main
+        main(args)
+        raise SystemExit(0)
+
+    opt = make_options(args)
+    train_dataset = make_dataset(opt, "train")
+    test_dataset = make_dataset(opt, "val")
     trainloader = torch.utils.data.DataLoader(
         train_dataset,
         batch_size=opt.train_batch_size,
@@ -312,4 +303,4 @@ if __name__ == '__main__':
                       % ('train', epoch, global_step, current_lr))
         
         # 保存模型
-        torch.save(model.state_dict(), os.path.join(save_path, 'model_epoch_%d.t7' % epoch)) 
+        torch.save(model.state_dict(), os.path.join(save_path, 'model_epoch_%d.t7' % epoch))

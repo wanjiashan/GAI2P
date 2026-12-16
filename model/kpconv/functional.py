@@ -17,7 +17,8 @@ def nearest_upsample(x, upsample_indices):
     # Add a last row with minimum features for shadow pools
     x = torch.cat((x, torch.zeros_like(x[:1, :])), 0)
     # Get features for each pooling location [n2, d]
-    x = index_select(x, upsample_indices[:, 0], dim=0)
+    closest = upsample_indices if upsample_indices.ndim == 1 else upsample_indices[:, 0]
+    x = index_select(x, closest, dim=0)
     return x
 
 

@@ -145,41 +145,29 @@ class GAI2P(nn.Module):
         elif mode == 'test':
             coarse_xy, pc_inline_index = fine_process(coarse_pc_score, pc_feature_norm, img_feature_norm)
             coarse_pc_points = pc_data_dict['points'][-1][pc_inline_index]
-            coarse_pc_index = point2node(pc_data_dict['points'][1], coarse_pc_points)
-            # coarse_pc_index = search_point_index(pc_data_dict['points'][1].cpu().numpy(), coarse_pc_points.cpu().numpy())
-            
-            fine_center_xy = coarse_xy.cuda() * 4
-            fine_img_feature_patch = torch.squeeze(extract_patch(img_upsample_s2, fine_center_xy))
-            fine_img_feature_patch = rearrange(fine_img_feature_patch, 'n c h w -> n c (h w)')
-            
-            
-            fine_pc_inline_feature = pc_decode_3[torch.squeeze(torch.Tensor(coarse_pc_index).long())]
+            fine_center_xy = coarse_xy * 4
+            if pc_inline_index.numel():
+                coarse_pc_index = point2node(pc_data_dict['points'][1], coarse_pc_points)
+                fine_img_feature_patch = extract_patch(img_upsample_s2, fine_center_xy)
+                fine_img_feature_patch = fine_img_feature_patch.squeeze(1).flatten(2)
+                fine_pc_inline_feature = pc_decode_3[coarse_pc_index]
+            else:
+                fine_img_feature_patch = img_upsample_s2.new_empty((0, img_upsample_s2.size(1), 16))
+                fine_pc_inline_feature = pc_decode_3[:0]
 
-        
         return img_feature_norm, pc_feature_norm, coarse_img_score, coarse_pc_score, fine_img_feature_patch, fine_pc_inline_feature, fine_center_xy, coarse_pc_points
 
 
 def fine_process(coarse_pc_score, coarse_pc_feature, coarse_img_feature):
-    coarse_pc_score = torch.squeeze(coarse_pc_score)
-    pc_inline_index = torch.where(coarse_pc_score >= 0.9)[0]
-    # print(len(pc_inline_index))
-    coarse_pc_inline_feature = coarse_pc_feature[:, pc_inline_index.long()] # [C, N]
-    coarse_img_feature_flatten = torch.squeeze(rearrange(coarse_img_feature, 'b c h w -> b c (h w)'))
-    # [1280, 391]
-    coarse_feature_distance = 1 - torch.sum(coarse_img_feature_flatten.unsqueeze(-1) * coarse_pc_inline_feature.unsqueeze(-2), dim=0)
-    # mask = coarse_feature_distance <= 0.2
-    # dist = coarse_feature_distance * mask
-    
-    # index in range 1280
-    corr_img_index = torch.argmin(coarse_feature_distance, dim=0)
-    img_x=torch.linspace(0,coarse_img_feature.size(-1)-1,coarse_img_feature.size(-1)).view(1,-1).expand(coarse_img_feature.size(-2),coarse_img_feature.size(-1)).unsqueeze(0).cuda()
-    img_y=torch.linspace(0,coarse_img_feature.size(-2)-1,coarse_img_feature.size(-2)).view(-1,1).expand(coarse_img_feature.size(-2),coarse_img_feature.size(-1)).unsqueeze(0).cuda()
-    img_xy=rearrange(torch.cat((img_x,img_y),dim=0), 'c h w -> c (h w)')
-    coarse_xy = img_xy[:,corr_img_index]
-    coarse_img_mask = (coarse_xy[0] >= 2) & (coarse_xy[0]<=62) & (coarse_xy[1]<=18) & (coarse_xy[1] >= 2)
-    coarse_xy_inline = coarse_xy[:, coarse_img_mask]
-    pc_inline_index = pc_inline_index[coarse_img_mask]
-    return coarse_xy_inline, pc_inline_index
+    pc_indices = torch.where(coarse_pc_score.reshape(-1) >= 0.9)[0]
+    height, width = coarse_img_feature.shape[-2:]
+    # Features are L2-normalized. Matrix multiplication avoids a C x HW x N tensor.
+    similarity = coarse_img_feature[0].flatten(1).T @ coarse_pc_feature[:, pc_indices]
+    pixels = similarity.argmax(dim=0)
+    x, y = pixels % width, pixels // width
+    valid = (x >= 1) & (x < width) & (y >= 1) & (y < height)
+    return torch.stack((x[valid], y[valid])), pc_indices[valid]
+
 
 def search_point_index(source_points, target_points):
     '''
@@ -269,4 +257,4 @@ class GAI2P_wrapper(nn.Module):
         return self.gai2p.forward(*inputs)
 
 
-    
+

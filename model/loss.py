@@ -59,7 +59,8 @@ def desc_loss(img_features, pc_features, correspondence_mask, pos_margin=0.2, ne
 
     neg_mask = correspondence_mask == 0
     neg_dist = dist[neg_mask]
-    neg_loss = torch.mean(torch.clamp(neg_margin - neg_dist, min=0))
+    # Repeated samples from a small projected region may have no negative pairs.
+    neg_loss = torch.clamp(neg_margin - neg_dist, min=0).sum() / max(neg_dist.numel(), 1)
 
     loss = pos_loss + neg_loss
     return loss, dist
